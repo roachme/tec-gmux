@@ -302,13 +302,34 @@ class Repo(Log):
                 repo = pygit2.Repository(repodir)
 
             for submodule in repo.submodules:
+                if submodule.path in self.ignored_paths(cfg):
+                    continue
                 submodule.init()
                 submodule.update(init=True, callbacks=remote_callbacks())
         return True
 
+    # Submodule paths opted out of gmux via 'ignore': true in cfg['modules'].
+    # Nested submodules cannot be configured, so they never have ignored paths.
+    def ignored_paths(self, cfg):
+        if 'subpath' in cfg:
+            return []
+        return [m['name'] for m in cfg.get('modules', []) if m.get('ignore')]
+
+    # Repo status with ignored submodules left out, so they neither block
+    # parent-level operations nor get their pointer committed.
+    def status(self, cfg):
+        repo = pygit2.Repository(self.path + cfg['name'])
+        ignored = self.ignored_paths(cfg)
+        return {
+            path: flags
+            for path, flags in repo.status().items()
+            if not any(path == i or path.startswith(i + "/") for i in ignored)
+        }
+
     def submodules(self, cfg):
         repo = pygit2.Repository(self.path + cfg['name'])
-        return [sm.path for sm in repo.submodules]
+        ignored = self.ignored_paths(cfg)
+        return [sm.path for sm in repo.submodules if sm.path not in ignored]
 
     # A submodule's own default branch: an explicit override from
     # cfg['modules'] wins; otherwise ask the submodule's own remote what
@@ -370,9 +391,8 @@ class Repo(Log):
     # whole repo/submodule name. Falls back to `fallback` when changes
     # touch root-level files or span multiple top-level directories (i.e.
     # there is no single common parent to point at).
-    def changed_part(self, reponame, fallback):
-        repo = pygit2.Repository(self.path + reponame)
-        paths = list(repo.status().keys())
+    def changed_part(self, cfg, fallback):
+        paths = list(self.status(cfg).keys())
         if not paths:
             return fallback
         dirs = [os.path.dirname(p) for p in paths]
@@ -386,12 +406,22 @@ class Repo(Log):
     def commit(self, cfg, taskid, part, message):
         reponame = cfg['name']
         repo = pygit2.Repository(self.path + reponame)
-        part = self.changed_part(reponame, part)
+        part = self.changed_part(cfg, part)
         pattern = cfg.get('commitpatt', "MSG")
         commit_message = pattern.replace("ID", taskid).replace("PART", part).replace("MSG", message)
 
         try:
             repo.index.add_all()
+            # libgit2 does not skip submodules on ':(exclude)' pathspecs, so
+            # put each ignored submodule's index entry back to what HEAD has.
+            head_tree = repo.head.peel(pygit2.Tree)
+            for path in self.ignored_paths(cfg):
+                try:
+                    entry = head_tree[path]
+                    repo.index.add(pygit2.IndexEntry(path, entry.id, entry.filemode))
+                except KeyError:
+                    if path in repo.index:
+                        repo.index.remove(path)
             repo.index.write()
             tree = repo.index.write_tree()
             user = repo.default_signature
@@ -530,9 +560,7 @@ class Repo(Log):
         return True
 
     def has_uncommited_changes(self, cfg):
-        repo = pygit2.Repository(self.path + cfg['name'])
-        status = repo.status()
-        return len(status) > 0
+        return len(self.status(cfg)) > 0
 
     def fetch(self, cfg, remote_name="origin"):
         repo = pygit2.Repository(self.path + cfg['name'])
@@ -615,7 +643,7 @@ class Repo(Log):
             self.log.err("'%s': no task branch stored yet, nothing to remove", cfg['name'])
             return False
         if branch_name in repo.branches:
-            if self._has_uncommited_changes(cfg['name']) == False:
+            if self._has_uncommited_changes(cfg) == False:
                 repo.checkout(repo.branches[cfg['branch']])
                 repo.branches.delete(branch_name)
             else:
@@ -632,7 +660,7 @@ class Repo(Log):
         branch = cfg['branch']
 
         if oldbranch == newbranch:
-            if self._has_uncommited_changes(reponame) == True:
+            if self._has_uncommited_changes(cfg) == True:
                 self.log.err(f"{reponame}: has uncommited changes")
                 return False
             elif self._branch_exist(reponame, oldbranch) == False:
@@ -650,9 +678,8 @@ class Repo(Log):
             return self._branch_create(reponame, newbranch, branch)
         return True
 
-    def _has_uncommited_changes(self, reponame):
-        repo = pygit2.Repository(self.path + reponame)
-        return bool(repo.status())
+    def _has_uncommited_changes(self, cfg):
+        return bool(self.status(cfg))
 
     def _branch_exist(self, reponame, branchname):
         repo = pygit2.Repository(self.path + reponame)

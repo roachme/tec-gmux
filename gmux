@@ -107,6 +107,10 @@ helpmsg = {
      Arguments:
        ID        Task ID, if not passed then current task ID is used
 
+     Notes:
+       'repos' lists active repos, i.e. repos (and submodules) whose task
+       branch has commits not yet in the default branch.
+
      Exit status:
        Under development
         """,
@@ -561,6 +565,16 @@ class Repo(Log):
 
     def has_uncommited_changes(self, cfg):
         return len(self.status(cfg)) > 0
+
+    # True if the task branch has commits that the default branch lacks.
+    def has_new_commits(self, cfg, branch_name):
+        repo = pygit2.Repository(self.path + cfg['name'])
+        task_branch = repo.branches.get(branch_name)
+        default_branch = repo.branches.get(cfg['branch'])
+        if task_branch is None or default_branch is None:
+            return False
+        ahead, _ = repo.ahead_behind(task_branch.target, default_branch.target)
+        return ahead > 0
 
     def fetch(self, cfg, remote_name="origin"):
         repo = pygit2.Repository(self.path + cfg['name'])
@@ -1018,9 +1032,18 @@ class Gmux(Repo):
                 retcode = 1
         return retcode
 
+    def active_repos(self, repo, branch_stored):
+        names = []
+        for cfg in self.settings['repos']:
+            for rcfg in [cfg, *repo.submodule_cfgs(cfg)]:
+                if repo.has_new_commits(rcfg, branch_stored):
+                    names.append(rcfg['name'])
+        return names
+
     def show(self):
         retcode = True
         unit = Unit(self._getpath())
+        repo = Repo(self.settings, self.args.taskbase)
 
         for taskid in self.taskids:
             if self.args.task_exist(taskid) is False:
@@ -1029,6 +1052,10 @@ class Gmux(Repo):
                 continue
 
             units = unit.get(taskid)
+            branch_stored = units.get('branch')
+            if branch_stored is not None:
+                print(f"repos : {', '.join(self.active_repos(repo, branch_stored))}")
+
             for key, value in units.items():
                 print(f"{key} : {value}")
         return GMUX_SUCCESS if retcode == True else GMUX_FAILURE
